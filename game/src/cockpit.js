@@ -31,9 +31,11 @@ export class Cockpit {
     this.mapCanvas = this.buildMinimapBase();
   }
 
-  /** The islands as a little chart, rendered once from the heightfield. */
+  /** The islands as a little chart, rendered once from the heightfield. Baked
+   * at twice the size it is drawn at, so the chart stays crisp on the panel
+   * when the frame is rasterised at a device pixel ratio of 2. */
   buildMinimapBase() {
-    const size = 152;
+    const size = 304;
     const canvas = document.createElement('canvas');
     canvas.width = size;
     canvas.height = size;

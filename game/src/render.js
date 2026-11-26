@@ -1,11 +1,14 @@
 // The renderer: a chase camera and a hand-rolled 3D projection onto a 2D canvas.
 //
 // The world is drawn in painter's order — sky, sun and stars; the sea; the island
-// heightfield as flat-shaded quads at three levels of detail; the airstrips as ground
-// decals; then the set dressing (villages, lighthouses, trees, the volcano's smoke) and
-// the glowing course rings, far to near. Colours come from the terrain's baked palette,
-// shaded by the sun and mixed toward the sortie's fog, so morning, midday and dusk are
-// the same world under different light. Nothing here loads a file or a library.
+// heightfield as smooth-shaded quads (a half-step near patch under the aeroplane,
+// then three levels of detail beyond it); the airstrips as ground decals; then the
+// set dressing (villages, lighthouses, trees, the volcano's smoke) and the glowing
+// course rings, far to near. Colours come from the terrain's baked palette,
+// shaded by the sun and mixed toward the sortie's fog, so morning, midday and
+// dusk are the same world under different light. Nothing here loads a file or
+// a library. All drawing is in CSS pixels: resize() sets a base transform of
+// the device pixel ratio, so the frame rasterises at native sharpness.
 
 import { WORLD_MIN, WORLD_STEP, WORLD_N, hash2 } from './terrain.js';
 import { STRIPS, VILLAGES, LIGHTHOUSES, stripPoint, sunVector } from './world.js';
@@ -14,7 +17,7 @@ function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
 function mix(a, b, t) { return a + (b - a) * t; }
 
 const LOD_PASSES = [ // terrain detail rings around the camera: grid step and radius band
-  { step: 1, rIn: 0, rOut: 700 },
+  { step: 1, rIn: 150, rOut: 700 }, // inside 210 m the half-step near patch draws instead
   { step: 2, rIn: 560, rOut: 1900 },
   { step: 4, rIn: 1750, rOut: 2950 },
 ];
@@ -29,6 +32,8 @@ export class Renderer {
     this.camPos = { x: 0, y: 100, z: 0 };
     this.camInit = false;
     this.projCache = new Map();
+    this.shadeCache = new Float32Array(WORLD_N * WORLD_N); // per-frame vertex light, 0 = not yet lit
+    this.nearCache = new Map(); // per-frame half-step vertices around the camera
     this.quads = [];
     this.quadCount = 0;
     this.drawables = [];
@@ -60,11 +65,19 @@ export class Renderer {
   }
 
   resize() {
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    this.width = Math.floor(window.innerWidth * dpr);
-    this.height = Math.floor(window.innerHeight * dpr);
-    this.canvas.width = this.width;
-    this.canvas.height = this.height;
+    // The logical size stays in CSS pixels; the backing store is that times the
+    // device pixel ratio (capped at 2), and the base transform scales every
+    // drawing call by the ratio. The whole frame — terrain, panel, HUD text,
+    // minimap — therefore rasterises at the display's native sharpness, while
+    // every layout constant in the game means the same thing at any ratio.
+    // (Setting canvas.width wipes the context state, so the transform is
+    // re-applied after the size, every time.)
+    this.dpr = Math.min(2, window.devicePixelRatio || 1);
+    this.width = Math.floor(this.canvas.clientWidth || window.innerWidth);
+    this.height = Math.floor(this.canvas.clientHeight || window.innerHeight);
+    this.canvas.width = Math.floor(this.width * this.dpr);
+    this.canvas.height = Math.floor(this.height * this.dpr);
+    this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     this.focal = (this.height / 2) / Math.tan(1.22 / 2);
   }
 
@@ -172,7 +185,10 @@ export class Renderer {
   }
 
   fogFactor(depth, palette) {
-    return clamp((depth - palette.fogNear) / (palette.fogFar - palette.fogNear), 0, 1);
+    // A smoothstep, not a ramp: the haze gathers gently at both ends of the
+    // range, so distant islands fade in rather than crossing a visible line.
+    const t = clamp((depth - palette.fogNear) / (palette.fogFar - palette.fogNear), 0, 1);
+    return t * t * (3 - 2 * t);
   }
 
   colourString(r, g, b, palette, fog) {
@@ -241,6 +257,13 @@ export class Renderer {
       glow.addColorStop(1, 'rgba(255,255,255,0)');
       ctx.fillStyle = glow;
       ctx.fillRect(sp.x - radius, sp.y - radius, radius * 2, radius * 2);
+      // A tighter, brighter core inside the glow, so the sun has a heart.
+      const coreR = this.height * 0.085;
+      const core = ctx.createRadialGradient(sp.x, sp.y, 0, sp.x, sp.y, coreR);
+      core.addColorStop(0, `rgba(${Math.min(255, sc[0] * 255 + 60) | 0},${Math.min(255, sc[1] * 255 + 50) | 0},${Math.min(255, sc[2] * 255 + 30) | 0},0.55)`);
+      core.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = core;
+      ctx.fillRect(sp.x - coreR, sp.y - coreR, coreR * 2, coreR * 2);
       ctx.fillStyle = `rgb(${Math.min(255, sc[0] * 255 + 40) | 0},${Math.min(255, sc[1] * 255 + 30) | 0},${sc[2] * 255 | 0})`;
       ctx.beginPath();
       ctx.arc(sp.x, sp.y, this.height * 0.028, 0, Math.PI * 2);
@@ -249,6 +272,15 @@ export class Renderer {
     } else {
       this.sunScreen = null;
     }
+    // A band of haze sitting on the horizon, so the sky melts into the
+    // distance instead of meeting the sea at a ruled line.
+    const haze = ctx.createLinearGradient(0, horizonY - h * 0.10, 0, horizonY + h * 0.03);
+    const fc = `${palette.fog[0] * 255 | 0},${palette.fog[1] * 255 | 0},${palette.fog[2] * 255 | 0}`;
+    haze.addColorStop(0, `rgba(${fc},0)`);
+    haze.addColorStop(0.72, `rgba(${fc},0.30)`);
+    haze.addColorStop(1, `rgba(${fc},0)`);
+    ctx.fillStyle = haze;
+    ctx.fillRect(0, Math.max(0, horizonY - h * 0.10), w, h * 0.13);
     this.horizonY = horizonY;
   }
 
@@ -303,11 +335,126 @@ export class Renderer {
     return p;
   }
 
+  /**
+   * The sun light at one grid vertex, lit from the smoothed slope there — the
+   * gradient across its neighbouring cells — and cached per frame. Neighbouring
+   * quads share the corner's light, so hillsides shade continuously instead of
+   * jumping between each quad's own private slope: the facets go away.
+   */
+  vertexLight(ix, iz, sun) {
+    const key = iz * WORLD_N + ix;
+    let light = this.shadeCache[key];
+    if (light === 0) {
+      const h = this.terrain.heights;
+      const ixL = Math.max(0, ix - 1);
+      const ixR = Math.min(WORLD_N - 1, ix + 1);
+      const izU = Math.max(0, iz - 1);
+      const izD = Math.min(WORLD_N - 1, iz + 1);
+      const nx = (h[iz * WORLD_N + ixL] - h[iz * WORLD_N + ixR]) / ((ixR - ixL) * WORLD_STEP);
+      const nz = (h[izU * WORLD_N + ix] - h[izD * WORLD_N + ix]) / ((izD - izU) * WORLD_STEP);
+      const inv = 1 / Math.hypot(nx, 1, nz);
+      light = clamp(0.86 + (nx * inv * sun.x + inv * sun.y + nz * inv * sun.z) * 0.30, 0.62, 1.14);
+      this.shadeCache[key] = light;
+    }
+    return light;
+  }
+
+  /** One half-step vertex of the near patch: its place on the bilinear surface,
+   * its smoothed light, and its colour mixed from the baked corners around it. */
+  nearVertex(hx, hz, sun) {
+    const key = hz * WORLD_N * 2 + hx;
+    let v = this.nearCache.get(key);
+    if (v === undefined) {
+      const half = WORLD_STEP / 2;
+      const x = WORLD_MIN + hx * half;
+      const z = WORLD_MIN + hz * half;
+      const h = this.terrain.heightAt(x, z);
+      const nx = (this.terrain.heightAt(x - half, z) - this.terrain.heightAt(x + half, z)) / WORLD_STEP;
+      const nz = (this.terrain.heightAt(x, z - half) - this.terrain.heightAt(x, z + half)) / WORLD_STEP;
+      const inv = 1 / Math.hypot(nx, 1, nz);
+      const light = clamp(0.86 + (nx * inv * sun.x + inv * sun.y + nz * inv * sun.z) * 0.30, 0.62, 1.14);
+      const gx = Math.min(WORLD_N - 2, Math.floor(hx / 2));
+      const gz = Math.min(WORLD_N - 2, Math.floor(hz / 2));
+      const tx = hx / 2 - gx;
+      const tz = hz / 2 - gz;
+      const c00 = [0, 0, 0]; const c10 = [0, 0, 0]; const c01 = [0, 0, 0]; const c11 = [0, 0, 0];
+      this.terrain.colourAt(gx, gz, c00);
+      this.terrain.colourAt(gx + 1, gz, c10);
+      this.terrain.colourAt(gx, gz + 1, c01);
+      this.terrain.colourAt(gx + 1, gz + 1, c11);
+      v = {
+        p: this.projectGround(x, h, z),
+        h,
+        light,
+        r: mix(mix(c00[0], c10[0], tx), mix(c01[0], c11[0], tx), tz),
+        g: mix(mix(c00[1], c10[1], tx), mix(c01[1], c11[1], tx), tz),
+        b: mix(mix(c00[2], c10[2], tx), mix(c01[2], c11[2], tx), tz),
+      };
+      this.nearCache.set(key, v);
+    }
+    return v;
+  }
+
+  /**
+   * The ground nearest the camera, resampled at half the grid step: every 25 m
+   * cell under the aeroplane becomes four 12.5 m quads sitting on the true
+   * bilinear surface, so the hillside the wheels are about to touch curves and
+   * shades smoothly. It reaches to 210 m and hands over to the step-1 pass
+   * there, overlapped the way the coarser passes already overlap each other.
+   */
+  drawTerrainNear(palette, sun) {
+    const half = WORLD_STEP / 2;
+    const maxH = (WORLD_N - 1) * 2 - 1;
+    const R = 210;
+    this.nearCache.clear();
+    const hx0 = Math.max(0, Math.floor((this.camPos.x - R - WORLD_MIN) / half));
+    const hx1 = Math.min(maxH, Math.ceil((this.camPos.x + R - WORLD_MIN) / half));
+    const hz0 = Math.max(0, Math.floor((this.camPos.z - R - WORLD_MIN) / half));
+    const hz1 = Math.min(maxH, Math.ceil((this.camPos.z + R - WORLD_MIN) / half));
+    for (let hz = hz0; hz <= hz1; hz += 1) {
+      for (let hx = hx0; hx <= hx1; hx += 1) {
+        const wx = WORLD_MIN + (hx + 0.5) * half;
+        const wz = WORLD_MIN + (hz + 0.5) * half;
+        const dxm = wx - this.camPos.x;
+        const dzm = wz - this.camPos.z;
+        if (dxm * dxm + dzm * dzm > R * R) continue;
+        if (this.depthOf(wx, this.camPos.y, wz) < -50) continue; // behind the camera
+        const v00 = this.nearVertex(hx, hz, sun);
+        const v10 = this.nearVertex(hx + 1, hz, sun);
+        const v01 = this.nearVertex(hx, hz + 1, sun);
+        const v11 = this.nearVertex(hx + 1, hz + 1, sun);
+        if (v00.h < -0.6 && v10.h < -0.6 && v01.h < -0.6 && v11.h < -0.6) continue; // open sea
+        const p00 = v00.p; const p10 = v10.p; const p01 = v01.p; const p11 = v11.p;
+        if ((p00.x < -80 && p10.x < -80 && p01.x < -80 && p11.x < -80)
+          || (p00.x > this.width + 80 && p10.x > this.width + 80 && p01.x > this.width + 80 && p11.x > this.width + 80)
+          || (p00.y < -80 && p10.y < -80 && p01.y < -80 && p11.y < -80)
+          || (p00.y > this.height + 80 && p10.y > this.height + 80 && p01.y > this.height + 80 && p11.y > this.height + 80)) continue;
+        let quad = this.quads[this.quadCount];
+        if (!quad) {
+          quad = { pts: new Float32Array(8), depth: 0, r: 0, g: 0, b: 0 };
+          this.quads[this.quadCount] = quad;
+        }
+        quad.pts[0] = p00.x; quad.pts[1] = p00.y;
+        quad.pts[2] = p10.x; quad.pts[3] = p10.y;
+        quad.pts[4] = p11.x; quad.pts[5] = p11.y;
+        quad.pts[6] = p01.x; quad.pts[7] = p01.y;
+        quad.depth = (p00.z + p10.z + p01.z + p11.z) / 4;
+        const shade = (v00.light + v10.light + v01.light + v11.light) / 4 * palette.light;
+        quad.r = (v00.r + v10.r + v01.r + v11.r) / 4 * shade;
+        quad.g = (v00.g + v10.g + v01.g + v11.g) / 4 * shade;
+        quad.b = (v00.b + v10.b + v01.b + v11.b) / 4 * shade;
+        this.quadCount += 1;
+      }
+    }
+  }
+
   drawTerrain(palette) {
     const { ctx } = this;
     const sun = sunVector(palette);
     this.projCache.clear();
+    this.shadeCache.fill(0);
     this.quadCount = 0;
+    this.drawTerrainNear(palette, sun);
     const camIx = (this.camPos.x - WORLD_MIN) / WORLD_STEP;
     const camIz = (this.camPos.z - WORLD_MIN) / WORLD_STEP;
     const col = [0, 0, 0];
@@ -342,12 +489,9 @@ export class Renderer {
             || (p00.x > this.width + 80 && p10.x > this.width + 80 && p01.x > this.width + 80 && p11.x > this.width + 80)
             || (p00.y < -80 && p10.y < -80 && p01.y < -80 && p11.y < -80)
             || (p00.y > this.height + 80 && p10.y > this.height + 80 && p01.y > this.height + 80 && p11.y > this.height + 80)) continue;
-          // Sun shading from the quad's slope.
-          const cell = step * WORLD_STEP;
-          const nx = (h00 + h01 - h10 - h11) / (2 * cell);
-          const nz = (h00 + h10 - h01 - h11) / (2 * cell);
-          const inv = 1 / Math.hypot(nx, 1, nz);
-          const shade = clamp(0.86 + (nx * inv * sun.x + inv * sun.y + nz * inv * sun.z) * 0.30, 0.62, 1.14) * palette.light;
+          // Sun shading: the average of the four corners' smoothed vertex light.
+          const shade = (this.vertexLight(ix, iz, sun) + this.vertexLight(ix + step, iz, sun)
+            + this.vertexLight(ix, iz + step, sun) + this.vertexLight(ix + step, iz + step, sun)) / 4 * palette.light;
           this.terrain.colourAt(ix, iz, col);
           this.terrain.colourAt(ix + step, iz + step, colB);
           let quad = this.quads[this.quadCount];
