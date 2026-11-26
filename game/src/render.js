@@ -1,14 +1,10 @@
 // The renderer: a chase camera and a hand-rolled 3D projection onto a 2D canvas.
-//
-// The world is drawn in painter's order — sky, sun and stars; the sea; the island
-// heightfield as smooth-shaded quads (a half-step near patch under the aeroplane,
-// then three levels of detail beyond it); the airstrips as ground decals; then the
-// set dressing (villages, lighthouses, trees, the volcano's smoke) and the glowing
-// course rings, far to near. Colours come from the terrain's baked palette,
-// shaded by the sun and mixed toward the sortie's fog, so morning, midday and
-// dusk are the same world under different light. Nothing here loads a file or
-// a library. All drawing is in CSS pixels: resize() sets a base transform of
-// the device pixel ratio, so the frame rasterises at native sharpness.
+// Painter's order — sky, sun and stars; the sea; the island heightfield as
+// smooth-shaded quads (a half-step near patch, then three LOD rings); the strips;
+// the set dressing and the glowing course rings, far to near. Colours come from
+// the terrain's baked palette, shaded by the sun and mixed toward the sortie's
+// fog. All drawing is in CSS pixels under a base transform of the device pixel
+// ratio (see resize), so the frame rasterises at native sharpness.
 
 import { WORLD_MIN, WORLD_STEP, WORLD_N, hash2 } from './terrain.js';
 import { STRIPS, VILLAGES, LIGHTHOUSES, stripPoint, sunVector } from './world.js';
@@ -61,17 +57,34 @@ export class Renderer {
     this.particles = []; // ring-pass bursts, spawned when a ring flips to done
     this.popups = []; // the points, floating up off a threaded ring
     this.ringStates = null; // last frame's ring states, to catch the flips
+    this.pulse = 0; // the camera's little flinch when a ring is threaded
+    this.wasAirborne = false; // for catching the moment of touchdown
+    this.birds = [];
+    const flocks = [ // the thermals the local birds ride: the peak, the port, the rock
+      { x: 2500, y: 748, z: -1900, r: 205 },
+      { x: 300, y: 215, z: 380, r: 150 },
+      { x: -2350, y: 195, z: 1450, r: 175 },
+    ];
+    flocks.forEach((f, fi) => {
+      for (let i = 0; i < 4; i += 1) {
+        this.birds.push({
+          ...f,
+          r: f.r * (0.75 + hash2(i, fi * 7 + 1) * 0.5),
+          ph: hash2(i, fi * 13 + 5) * 6.28,
+          w: (0.09 + hash2(i, fi * 3 + 9) * 0.07) * (fi === 1 ? -1 : 1),
+          flap: 6.5 + hash2(i, fi * 11 + 31) * 3,
+        });
+      }
+    });
     this.resize();
   }
 
   resize() {
     // The logical size stays in CSS pixels; the backing store is that times the
-    // device pixel ratio (capped at 2), and the base transform scales every
-    // drawing call by the ratio. The whole frame — terrain, panel, HUD text,
-    // minimap — therefore rasterises at the display's native sharpness, while
-    // every layout constant in the game means the same thing at any ratio.
-    // (Setting canvas.width wipes the context state, so the transform is
-    // re-applied after the size, every time.)
+    // device pixel ratio (capped at 2), and the base transform scales every draw
+    // call by it, so the whole frame rasterises at native sharpness while every
+    // layout constant means the same thing at any ratio. (Setting canvas.width
+    // wipes the context state, so the transform is re-applied every time.)
     this.dpr = Math.min(2, window.devicePixelRatio || 1);
     this.width = Math.floor(this.canvas.clientWidth || window.innerWidth);
     this.height = Math.floor(this.canvas.clientHeight || window.innerHeight);
@@ -79,12 +92,13 @@ export class Renderer {
     this.canvas.height = Math.floor(this.height * this.dpr);
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     this.focal = (this.height / 2) / Math.tan(1.22 / 2);
+    this.focalNow = this.focal;
   }
 
   /** Place the chase camera behind the aeroplane, smoothed so it never fights the pilot. */
   updateCamera(flight, dt) {
     const fwd = flight.forward();
-    const back = 16.5;
+    const back = 16.5 + flight.throttle * 2.4; // the camera leans back as the power comes on
     const target = {
       x: flight.pos.x - fwd.x * back,
       y: flight.pos.y - fwd.y * back + 5.4,
@@ -107,13 +121,20 @@ export class Renderer {
       y: flight.pos.y + fwd.y * 60 + 1.5,
       z: flight.pos.z + fwd.z * 60,
     };
+    // Behind the title the camera breathes: a slow sway across the line of flight.
+    if (this.attract) {
+      const hl = Math.hypot(fwd.x, fwd.z) || 1;
+      const sway = Math.sin(this.timeNow * 0.10) * 9;
+      look.x += (-fwd.z / hl) * sway;
+      look.z += (fwd.x / hl) * sway;
+    }
     let fx = look.x - this.camPos.x;
     let fy = look.y - this.camPos.y;
     let fz = look.z - this.camPos.z;
     const fl = Math.hypot(fx, fy, fz) || 1;
     fx /= fl; fy /= fl; fz /= fl;
-    // Camera basis: right is level with the horizon, up completes the frame, and the pair
-    // is then rolled a little with the aeroplane so a bank feels like a bank.
+    // Camera basis: right level with the horizon, up completing the frame, the
+    // pair then rolled a little with the aeroplane so a bank feels like a bank.
     let rx = -fz;
     let rz = fx;
     const dot = rx * fx + rz * fz; // make right perpendicular to forward
@@ -158,15 +179,15 @@ export class Renderer {
     const cx = dx * b.r.x + dy * b.r.y + dz * b.r.z;
     const cy = dx * b.u.x + dy * b.u.y + dz * b.u.z;
     return {
-      x: this.width / 2 + (cx * this.focal) / cz,
-      y: this.height / 2 - (cy * this.focal) / cz,
+      x: this.width / 2 + (cx * this.focalNow) / cz,
+      y: this.height / 2 - (cy * this.focalNow) / cz,
       z: cz,
     };
   }
 
   /**
-   * Project a terrain vertex, clamping points at or behind the near plane onto it instead
-   * of dropping them — the ground under the camera must never tear open into holes.
+   * Project a terrain vertex, clamping points at or behind the near plane onto
+   * it instead of dropping them — the ground under the camera must never tear.
    */
   projectGround(x, y, z) {
     const dx = x - this.camPos.x;
@@ -178,8 +199,8 @@ export class Renderer {
     const cy = dx * b.u.x + dy * b.u.y + dz * b.u.z;
     if (cz < 2.2) cz = 2.2;
     return {
-      x: this.width / 2 + (cx * this.focal) / cz,
-      y: this.height / 2 - (cy * this.focal) / cz,
+      x: this.width / 2 + (cx * this.focalNow) / cz,
+      y: this.height / 2 - (cy * this.focalNow) / cz,
       z: cz,
     };
   }
@@ -198,9 +219,56 @@ export class Renderer {
     return `rgb(${fr},${fg},${fb})`;
   }
 
+  /** Fill a polygon through projected points, in the current fill style. */
+  fillPoly(pts) {
+    const { ctx } = this;
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i].x, pts[i].y);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  /** The next pooled terrain quad record, grown on first use. */
+  nextQuad() {
+    let quad = this.quads[this.quadCount];
+    if (!quad) {
+      quad = { pts: new Float32Array(8), depth: 0, r: 0, g: 0, b: 0 };
+      this.quads[this.quadCount] = quad;
+    }
+    return quad;
+  }
+
+  /** Fill a pooled quad from its four projected corners, and set its depth. */
+  setQuad(quad, p00, p10, p11, p01) {
+    const q = quad.pts;
+    q[0] = p00.x; q[1] = p00.y; q[2] = p10.x; q[3] = p10.y;
+    q[4] = p11.x; q[5] = p11.y; q[6] = p01.x; q[7] = p01.y;
+    quad.depth = (p00.z + p10.z + p01.z + p11.z) / 4;
+  }
+
+  /** True when a quad's four corners all sit off the same edge of the screen. */
+  offScreen(a, b, c, d) {
+    const w = this.width + 80;
+    const h = this.height + 80;
+    return (a.x < -80 && b.x < -80 && c.x < -80 && d.x < -80)
+      || (a.x > w && b.x > w && c.x > w && d.x > w)
+      || (a.y < -80 && b.y < -80 && c.y < -80 && d.y < -80)
+      || (a.y > h && b.y > h && c.y > h && d.y > h);
+  }
+
   /** The whole frame: view is { flight, palette, rings, time, sortie }. */
   render(view) {
     const palette = view.palette;
+    this.timeNow = view.time;
+    this.attract = !!view.attract;
+    // The ring pulse: a brief widening of the lens the moment a ring is threaded.
+    this.pulse = Math.max(0, this.pulse - view.dt * 1.9);
+    this.focalNow = this.focal * (1 + 0.05 * this.pulse * this.pulse);
+    // Touchdown throws up the dust of the strip (or the spray of the sea).
+    const fl = view.flight;
+    if (this.wasAirborne && fl.onGround && fl.airspeed > 8) this.dustBurst(fl);
+    this.wasAirborne = !fl.onGround;
     this.updateCamera(view.flight, view.dt);
     this.drawSky(palette, view.time);
     this.drawSea(palette, view.time);
@@ -215,11 +283,16 @@ export class Renderer {
       p.x += p.vx * view.dt;
       p.y += p.vy * view.dt;
       p.z += p.vz * view.dt;
-      p.vy -= 2.4 * view.dt;
+      if (p.kind === 'dust') { // dust drifts and settles; sparks fall
+        p.vx *= 1 - 1.6 * view.dt;
+        p.vz *= 1 - 1.6 * view.dt;
+        p.vy *= 1 - 2.2 * view.dt;
+      } else p.vy -= 2.4 * view.dt;
     }
     this.particles = this.particles.filter((p) => p.age < p.life);
     for (const p of this.popups) p.age += view.dt;
     this.popups = this.popups.filter((p) => p.age < 1.25);
+    this.drawSpeedStreaks(view);
   }
 
   drawSky(palette, time) {
@@ -257,7 +330,6 @@ export class Renderer {
       glow.addColorStop(1, 'rgba(255,255,255,0)');
       ctx.fillStyle = glow;
       ctx.fillRect(sp.x - radius, sp.y - radius, radius * 2, radius * 2);
-      // A tighter, brighter core inside the glow, so the sun has a heart.
       const coreR = this.height * 0.085;
       const core = ctx.createRadialGradient(sp.x, sp.y, 0, sp.x, sp.y, coreR);
       core.addColorStop(0, `rgba(${Math.min(255, sc[0] * 255 + 60) | 0},${Math.min(255, sc[1] * 255 + 50) | 0},${Math.min(255, sc[2] * 255 + 30) | 0},0.55)`);
@@ -272,8 +344,7 @@ export class Renderer {
     } else {
       this.sunScreen = null;
     }
-    // A band of haze sitting on the horizon, so the sky melts into the
-    // distance instead of meeting the sea at a ruled line.
+    // A band of haze on the horizon, so the sky melts into the distance.
     const haze = ctx.createLinearGradient(0, horizonY - h * 0.10, 0, horizonY + h * 0.03);
     const fc = `${palette.fog[0] * 255 | 0},${palette.fog[1] * 255 | 0},${palette.fog[2] * 255 | 0}`;
     haze.addColorStop(0, `rgba(${fc},0)`);
@@ -306,8 +377,7 @@ export class Renderer {
       ctx.lineTo(sx - w * 0.11, h);
       ctx.closePath();
       ctx.fill();
-      // Sparkles on the path: short bright dashes that twinkle as the water
-      // moves — seeded, so the pattern is steady and only the light dances.
+      // Sparkles on the path: seeded dashes that twinkle as the water moves.
       for (let i = 0; i < 46; i += 1) {
         const f = hash2(i, 733); // how far down the path
         const g = hash2(i, 977); // how far across it
@@ -336,10 +406,9 @@ export class Renderer {
   }
 
   /**
-   * The sun light at one grid vertex, lit from the smoothed slope there — the
-   * gradient across its neighbouring cells — and cached per frame. Neighbouring
-   * quads share the corner's light, so hillsides shade continuously instead of
-   * jumping between each quad's own private slope: the facets go away.
+   * The sun light at one grid vertex, from the smoothed slope across its
+   * neighbouring cells, cached per frame. Neighbouring quads share the corner's
+   * light, so hillsides shade continuously instead of in per-quad facets.
    */
   vertexLight(ix, iz, sun) {
     const key = iz * WORLD_N + ix;
@@ -359,8 +428,7 @@ export class Renderer {
     return light;
   }
 
-  /** One half-step vertex of the near patch: its place on the bilinear surface,
-   * its smoothed light, and its colour mixed from the baked corners around it. */
+  /** One half-step vertex of the near patch: bilinear place, light and colour. */
   nearVertex(hx, hz, sun) {
     const key = hz * WORLD_N * 2 + hx;
     let v = this.nearCache.get(key);
@@ -397,10 +465,9 @@ export class Renderer {
 
   /**
    * The ground nearest the camera, resampled at half the grid step: every 25 m
-   * cell under the aeroplane becomes four 12.5 m quads sitting on the true
-   * bilinear surface, so the hillside the wheels are about to touch curves and
-   * shades smoothly. It reaches to 210 m and hands over to the step-1 pass
-   * there, overlapped the way the coarser passes already overlap each other.
+   * cell becomes four 12.5 m quads on the true bilinear surface, so the hillside
+   * the wheels are about to touch curves smoothly. It reaches to 210 m and hands
+   * over to the step-1 pass there, overlapped as the coarser passes overlap.
    */
   drawTerrainNear(palette, sun) {
     const half = WORLD_STEP / 2;
@@ -425,20 +492,9 @@ export class Renderer {
         const v11 = this.nearVertex(hx + 1, hz + 1, sun);
         if (v00.h < -0.6 && v10.h < -0.6 && v01.h < -0.6 && v11.h < -0.6) continue; // open sea
         const p00 = v00.p; const p10 = v10.p; const p01 = v01.p; const p11 = v11.p;
-        if ((p00.x < -80 && p10.x < -80 && p01.x < -80 && p11.x < -80)
-          || (p00.x > this.width + 80 && p10.x > this.width + 80 && p01.x > this.width + 80 && p11.x > this.width + 80)
-          || (p00.y < -80 && p10.y < -80 && p01.y < -80 && p11.y < -80)
-          || (p00.y > this.height + 80 && p10.y > this.height + 80 && p01.y > this.height + 80 && p11.y > this.height + 80)) continue;
-        let quad = this.quads[this.quadCount];
-        if (!quad) {
-          quad = { pts: new Float32Array(8), depth: 0, r: 0, g: 0, b: 0 };
-          this.quads[this.quadCount] = quad;
-        }
-        quad.pts[0] = p00.x; quad.pts[1] = p00.y;
-        quad.pts[2] = p10.x; quad.pts[3] = p10.y;
-        quad.pts[4] = p11.x; quad.pts[5] = p11.y;
-        quad.pts[6] = p01.x; quad.pts[7] = p01.y;
-        quad.depth = (p00.z + p10.z + p01.z + p11.z) / 4;
+        if (this.offScreen(p00, p10, p01, p11)) continue;
+        const quad = this.nextQuad();
+        this.setQuad(quad, p00, p10, p11, p01);
         const shade = (v00.light + v10.light + v01.light + v11.light) / 4 * palette.light;
         quad.r = (v00.r + v10.r + v01.r + v11.r) / 4 * shade;
         quad.g = (v00.g + v10.g + v01.g + v11.g) / 4 * shade;
@@ -485,25 +541,14 @@ export class Renderer {
           const p01 = this.vertex(ix, iz + step);
           const p11 = this.vertex(ix + step, iz + step);
           if (!p10 || !p01 || !p11) continue;
-          if ((p00.x < -80 && p10.x < -80 && p01.x < -80 && p11.x < -80)
-            || (p00.x > this.width + 80 && p10.x > this.width + 80 && p01.x > this.width + 80 && p11.x > this.width + 80)
-            || (p00.y < -80 && p10.y < -80 && p01.y < -80 && p11.y < -80)
-            || (p00.y > this.height + 80 && p10.y > this.height + 80 && p01.y > this.height + 80 && p11.y > this.height + 80)) continue;
+          if (this.offScreen(p00, p10, p01, p11)) continue;
           // Sun shading: the average of the four corners' smoothed vertex light.
           const shade = (this.vertexLight(ix, iz, sun) + this.vertexLight(ix + step, iz, sun)
             + this.vertexLight(ix, iz + step, sun) + this.vertexLight(ix + step, iz + step, sun)) / 4 * palette.light;
           this.terrain.colourAt(ix, iz, col);
           this.terrain.colourAt(ix + step, iz + step, colB);
-          let quad = this.quads[this.quadCount];
-          if (!quad) {
-            quad = { pts: new Float32Array(8), depth: 0, r: 0, g: 0, b: 0 };
-            this.quads[this.quadCount] = quad;
-          }
-          quad.pts[0] = p00.x; quad.pts[1] = p00.y;
-          quad.pts[2] = p10.x; quad.pts[3] = p10.y;
-          quad.pts[4] = p11.x; quad.pts[5] = p11.y;
-          quad.pts[6] = p01.x; quad.pts[7] = p01.y;
-          quad.depth = (p00.z + p10.z + p01.z + p11.z) / 4;
+          const quad = this.nextQuad();
+          this.setQuad(quad, p00, p10, p11, p01);
           quad.r = (col[0] + colB[0]) / 2 * shade;
           quad.g = (col[1] + colB[1]) / 2 * shade;
           quad.b = (col[2] + colB[2]) / 2 * shade;
@@ -540,11 +585,7 @@ export class Renderer {
       const depth = corners.reduce((s, c) => s + c.z, 0) / 4;
       const fog = this.fogFactor(depth, palette);
       ctx.fillStyle = this.colourString(133, 110, 74, palette, fog);
-      ctx.beginPath();
-      ctx.moveTo(corners[0].x, corners[0].y);
-      for (let i = 1; i < 4; i += 1) ctx.lineTo(corners[i].x, corners[i].y);
-      ctx.closePath();
-      ctx.fill();
+      this.fillPoly(corners);
       // Threshold bars at both ends, in worn white.
       ctx.fillStyle = this.colourString(232, 230, 220, palette, fog);
       for (const endSign of [-1, 1]) {
@@ -557,11 +598,7 @@ export class Renderer {
             stripPoint(strip, endSign * (strip.length / 2 - 4), across + 1.1),
           ].map((c) => this.project(c.x, strip.elev + 0.35, c.z));
           if (barPts.some((c) => !c)) continue;
-          ctx.beginPath();
-          ctx.moveTo(barPts[0].x, barPts[0].y);
-          for (let i = 1; i < 4; i += 1) ctx.lineTo(barPts[i].x, barPts[i].y);
-          ctx.closePath();
-          ctx.fill();
+          this.fillPoly(barPts);
         }
       }
       // Centreline dashes.
@@ -571,11 +608,7 @@ export class Renderer {
           stripPoint(strip, d + 26, 0.9), stripPoint(strip, d, 0.9),
         ].map((c) => this.project(c.x, strip.elev + 0.35, c.z));
         if (dash.some((c) => !c)) continue;
-        ctx.beginPath();
-        ctx.moveTo(dash[0].x, dash[0].y);
-        for (let i = 1; i < 4; i += 1) ctx.lineTo(dash[i].x, dash[i].y);
-        ctx.closePath();
-        ctx.fill();
+        this.fillPoly(dash);
       }
       // Edge lights once the light goes: two rows of amber dots.
       if (palette.stars > 0.25) {
@@ -647,13 +680,21 @@ export class Renderer {
         draw: () => this.drawSmokePuff(puff, palette),
       });
     }
+    for (const b of this.birds) {
+      const a = b.ph + view.time * b.w;
+      const bx = b.x + Math.cos(a) * b.r;
+      const bz = b.z + Math.sin(a) * b.r;
+      const by = b.y + Math.sin(view.time * 0.6 + b.ph) * 7;
+      const depth = this.depthOf(bx, by, bz);
+      if (depth < 15 || depth > 1100) continue;
+      items.push({ depth, draw: () => this.drawBird(bx, by, bz, view.time + b.ph * 3, b.flap, palette) });
+    }
     items.sort((a, b) => b.depth - a.depth);
     for (const item of items) if (item.depth > 0) item.draw();
     // Bursts and popups ride on top of the world they celebrate.
     for (const p of this.particles) this.drawParticle(p);
     for (const p of this.popups) this.drawPopup(p);
-    // Clouds ride above the world, drawn last among the scenery — and they
-    // drift, slowly, on the same wind the aeroplane fights.
+    // Clouds ride above the world, drawn last, drifting on the wind.
     const clouds = this.clouds
       .map((c) => {
         const pos = this.cloudPos(c, view.time);
@@ -672,8 +713,7 @@ export class Renderer {
     return { x: x - span / 2, y: c.y, z: c.z };
   }
 
-  /** Cloud shadows: soft dark pools on the sea and the low ground, thrown
-   * opposite the sun — the cheapest life a sky can give the water. */
+  /** Cloud shadows: soft dark pools on the sea and low ground, opposite the sun. */
   drawCloudShadows(view) {
     const { ctx } = this;
     const palette = view.palette;
@@ -698,6 +738,7 @@ export class Renderer {
 
   /** A threaded ring bursts: sparks in its own plane, and the points float up. */
   ringBurst(ring, prev, next, view) {
+    this.pulse = 1;
     let nx = next.x - prev.x;
     let nz = next.z - prev.z;
     const nl = Math.hypot(nx, nz) || 1;
@@ -725,8 +766,38 @@ export class Renderer {
     }
   }
 
+  /** The wheels meet the ground: a rolling puff of dust, or spray over water. */
+  dustBurst(flight) {
+    const ground = Math.max(0, this.terrain.heightAt(flight.pos.x, flight.pos.z));
+    const spray = ground < 1;
+    const count = Math.min(22, 12 + Math.round(flight.airspeed * 0.25));
+    for (let k = 0; k < count; k += 1) {
+      const a = hash2(k, 41) * Math.PI * 2;
+      const sp = 2.5 + hash2(k, 43) * 5;
+      this.particles.push({
+        x: flight.pos.x, y: ground + 0.8, z: flight.pos.z,
+        vx: Math.cos(a) * sp - flight.vel.x * 0.25,
+        vy: 0.8 + hash2(k, 47) * 1.9,
+        vz: Math.sin(a) * sp - flight.vel.z * 0.25,
+        age: 0, life: 0.7 + hash2(k, 53) * 0.5, kind: 'dust', spray,
+      });
+    }
+  }
+
   drawParticle(p) {
     const { ctx } = this;
+    if (p.kind === 'dust') {
+      const a = this.project(p.x, p.y, p.z);
+      if (!a) return;
+      const r = clamp((1.5 + p.age * 9) * this.focal / Math.max(24, a.z) * 0.10, 1.2, 20);
+      ctx.fillStyle = p.spray
+        ? `rgba(225,238,242,${0.30 * (1 - p.age / p.life)})`
+        : `rgba(198,180,148,${0.32 * (1 - p.age / p.life)})`;
+      ctx.beginPath();
+      ctx.arc(a.x, a.y, r, 0, Math.PI * 2);
+      ctx.fill();
+      return;
+    }
     const a = this.project(p.x, p.y, p.z);
     const b = this.project(p.x + p.vx * 0.035, p.y + p.vy * 0.035, p.z + p.vz * 0.035);
     if (!a || !b) return;
@@ -751,6 +822,47 @@ export class Renderer {
     ctx.fillText(p.text, s.x + 1.5, s.y + 1.5);
     ctx.fillStyle = `rgba(255,176,84,${alpha})`;
     ctx.fillText(p.text, s.x, s.y);
+  }
+
+  /** A bird on a thermal: two wings and a flap, drawn as a gull's shallow M. */
+  drawBird(x, y, z, t, flap, palette) {
+    const p = this.project(x, y, z);
+    if (!p) return;
+    const s = clamp(this.focal * 1.35 / Math.max(18, p.z), 2.2, 13);
+    const lift = Math.sin(t * flap) * s * 0.55;
+    const { ctx } = this;
+    ctx.strokeStyle = `rgba(26,30,34,${0.8 * (1 - this.fogFactor(p.z, palette) * 0.7)})`;
+    ctx.lineWidth = Math.max(1.2, s * 0.16);
+    ctx.beginPath();
+    ctx.moveTo(p.x - s, p.y - lift);
+    ctx.lineTo(p.x, p.y + s * 0.24);
+    ctx.lineTo(p.x + s, p.y - lift);
+    ctx.stroke();
+  }
+
+  /** Speed made visible: pale streaks racing outward past the frame's edges. */
+  drawSpeedStreaks(view) {
+    const f = clamp((view.flight.airspeed - 48) / 20, 0, 1);
+    if (f <= 0) return;
+    const { ctx, width: w, height: h } = this;
+    const cx = w / 2;
+    const cy = h / 2;
+    const diag = Math.hypot(w, h) / 2;
+    ctx.lineWidth = 1.6;
+    for (let i = 0; i < 18; i += 1) {
+      const a = hash2(i, 71) * Math.PI * 2;
+      const cycle = (hash2(i, 83) + view.time * (0.9 + f)) % 1;
+      const rad = (0.34 + cycle * 0.30) * diag;
+      const x = cx + Math.cos(a) * rad;
+      const y = cy + Math.sin(a) * rad;
+      if (y > h * 0.74) continue; // never across the panel
+      const len = (14 + cycle * 46) * (0.5 + f);
+      ctx.strokeStyle = `rgba(235,245,255,${0.17 * f * Math.sin(cycle * Math.PI)})`;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + Math.cos(a) * len, y + Math.sin(a) * len);
+      ctx.stroke();
+    }
   }
 
   depthOf(x, y, z) {
@@ -783,9 +895,8 @@ export class Renderer {
     const isNext = ring.state === 'next';
     const centre = this.project(ring.x, ring.alt, ring.z);
     if (!centre) return;
-    // A ring very close to the camera — one being threaded, or one passing just
-    // beside the aeroplane — projects into a screen-filling smear; fade it out over
-    // the last few metres instead so the near pass reads as a flash of light.
+    // A ring very close to the camera projects into a screen-filling smear;
+    // fade it out over the last few metres so the near pass reads as light.
     const nearFade = clamp((centre.z - 6) / 34, 0, 1);
     if (nearFade <= 0) return;
     const fog = this.fogFactor(centre.z, palette);
@@ -872,14 +983,7 @@ export class Renderer {
     const wall = this.colourString(226, 214, 188, palette, fog);
     const wallShade = this.colourString(196, 182, 152, palette, fog);
     const roof = this.colourString(164, 84, 58, palette, fog);
-    const face = (pts, style) => {
-      ctx.fillStyle = style;
-      ctx.beginPath();
-      ctx.moveTo(pts[0].x, pts[0].y);
-      for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i].x, pts[i].y);
-      ctx.closePath();
-      ctx.fill();
-    };
+    const face = (pts, style) => { ctx.fillStyle = style; this.fillPoly(pts); };
     face([base[0], base[1], top[1], top[0]], wall);
     face([base[1], base[2], top[2], top[1]], wallShade);
     face([base[2], base[3], top[3], top[2]], wall);
@@ -940,8 +1044,8 @@ export class Renderer {
     }
   }
 
-  /** Trees on the near ground: a seeded scatter, drawn as little conifers. The
-   * woods are thick enough to read as woods — most cells grow one, many grow two. */
+  /** Trees on the near ground: a seeded scatter of little conifers, thick
+   * enough to read as woods — most cells grow one, many grow two. */
   collectTrees(items) {
     const cell = 95;
     const cx = Math.floor(this.camPos.x / cell);

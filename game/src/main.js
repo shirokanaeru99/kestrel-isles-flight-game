@@ -1,11 +1,9 @@
-// Kestrel Isles — the conductor.
-//
-// Owns the canvas and the clock, and runs the game's states: the title screen (behind
-// which the autopilot flies a demonstration circuit of the first sortie), the briefing,
-// the sortie itself, pause, and the debrief. The simulation steps at a fixed 60 Hz
-// whatever the display does; rendering, the instrument panel and the sound follow it.
-// A ?shot=<scene> address stages one of shots.js's frozen scenes instead, for the entry's
-// screenshots.
+// Kestrel Isles — the conductor. Owns the canvas and the clock, and runs the
+// game's states: the title screen (behind which the autopilot flies a rotating
+// demonstration), the briefing, the sortie itself, pause, and the debrief. The
+// simulation steps at a fixed 60 Hz whatever the display does; rendering, the
+// panel and the sound follow it. A ?shot=<scene> address stages a frozen scene
+// from shots.js instead, for the entry's screenshots.
 
 import { Input } from './input.js';
 import { SoundEngine } from './audio.js';
@@ -335,6 +333,7 @@ class Game {
       dt,
       wind: windAt(sortie, flight.time),
       scoreGain: run.lastRingGain,
+      attract: isDemo,
     });
     const stick = isDemo ? { pitch: 0, roll: 0 } : this.input.stick();
     this.planeView.draw(ctx, flight, stick, this.time, renderer.width, renderer.height);

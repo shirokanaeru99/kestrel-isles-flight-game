@@ -1,10 +1,9 @@
-// Every sound in Kestrel Isles is synthesized with WebAudio — there are no audio files.
-//
-// The engine is a sawtooth and a sub oscillator through a low-pass filter, its pitch and
-// brightness following the propeller, with a slow chop laid over it. The wind is filtered
-// noise that rises with airspeed. Bells mark a ring flown through, a thud and a rumble mark
-// an arrival, and a soft pad-and-pluck score of my own chords plays underneath, scheduled
-// a step ahead of the clock so it never stutters with the frame rate.
+// Every sound in Kestrel Isles is synthesized with WebAudio — no audio files.
+// The engine is a sawtooth, a sub oscillator and a third-harmonic triangle through
+// a low-pass filter, its pitch following the propeller, with a slow chop over it.
+// The wind is filtered noise that rises and gusts with airspeed, plus a whistle
+// layer at speed. A chime marks a ring flown through, a thud an arrival, and a
+// soft pad-and-pluck score plays underneath, scheduled ahead of the clock.
 
 const CHORDS = [ // a gentle four-chord loop, each held four seconds (frequencies in Hz)
   [130.81, 196.00, 246.94, 329.63], // C3 G3 B3 E4 — Cmaj7
@@ -20,6 +19,7 @@ export class SoundEngine {
     this.muted = false;
     this.musicOn = true;
     this.beepClock = 0;
+    this.gustClock = 0;
     this.musicClock = 0;
     this.chordIndex = 0;
     this.melodyStep = 2;
@@ -57,12 +57,22 @@ export class SoundEngine {
     saw.connect(this.engineFilter);
     sub.connect(subGain);
     subGain.connect(this.engineFilter);
+    // A triangle at the saw's third harmonic: the propeller's buzz.
+    const harm = ctx.createOscillator();
+    harm.type = 'triangle';
+    harm.frequency.value = 186;
+    const harmGain = ctx.createGain();
+    harmGain.gain.value = 0.24;
+    harm.connect(harmGain);
+    harmGain.connect(this.engineFilter);
     this.engineFilter.connect(this.engineGain);
     this.engineGain.connect(this.master);
     saw.start();
     sub.start();
+    harm.start();
     this.engineOsc = saw;
     this.engineSub = sub;
+    this.engineHarm = harm;
     this.chop = ctx.createOscillator();
     this.chop.type = 'sine';
     this.chop.frequency.value = 11;
@@ -95,6 +105,22 @@ export class SoundEngine {
     this.windFilter.connect(this.windGain);
     this.windGain.connect(this.master);
     windSource.start();
+    // The whistle layer: the same noise, faster and higher, silent until the
+    // airspeed is real — the note the airframe sings only when hurrying.
+    const whistle = ctx.createBufferSource();
+    whistle.buffer = noiseBuffer;
+    whistle.loop = true;
+    whistle.playbackRate.value = 1.7;
+    this.whistleFilter = ctx.createBiquadFilter();
+    this.whistleFilter.type = 'bandpass';
+    this.whistleFilter.frequency.value = 1300;
+    this.whistleFilter.Q.value = 2.6;
+    this.whistleGain = ctx.createGain();
+    this.whistleGain.gain.value = 0.0;
+    whistle.connect(this.whistleFilter);
+    this.whistleFilter.connect(this.whistleGain);
+    this.whistleGain.connect(this.master);
+    whistle.start();
 
     this.musicGain = ctx.createGain();
     this.musicGain.gain.value = 0.16;
@@ -114,13 +140,22 @@ export class SoundEngine {
     const rpm = flight.rpm;
     this.engineOsc.frequency.setTargetAtTime(38 + rpm * 66, t, 0.06);
     this.engineSub.frequency.setTargetAtTime(19 + rpm * 33, t, 0.06);
+    this.engineHarm.frequency.setTargetAtTime((38 + rpm * 66) * 3, t, 0.06);
     this.engineFilter.frequency.setTargetAtTime(260 + rpm * 1050, t, 0.08);
     this.chop.frequency.setTargetAtTime(6 + rpm * 17, t, 0.1);
     const engineLevel = flight.onGround && flight.airspeed < 1 && rpm < 0.3 ? 0.018 : 0.028 + rpm * 0.05;
     this.engineGain.gain.setTargetAtTime(engineLevel, t, 0.09);
-    const windLevel = Math.min(0.20, Math.pow(flight.airspeed / 62, 2) * 0.20);
+    // The wind breathes: two slow sines against each other gust it up and down.
+    this.gustClock += dt;
+    const gust = flight.onGround ? 1
+      : 0.86 + 0.20 * Math.sin(this.gustClock * 0.6) * Math.sin(this.gustClock * 0.173 + 1.3);
+    const windLevel = Math.min(0.20, Math.pow(flight.airspeed / 62, 2) * 0.20) * gust;
     this.windGain.gain.setTargetAtTime(windLevel, t, 0.12);
     this.windFilter.frequency.setTargetAtTime(320 + flight.airspeed * 13, t, 0.12);
+    const whistleLevel = flight.onGround ? 0
+      : Math.max(0, Math.min(1, (flight.airspeed - 40) / 26)) * 0.045;
+    this.whistleGain.gain.setTargetAtTime(whistleLevel, t, 0.15);
+    this.whistleFilter.frequency.setTargetAtTime(820 + flight.airspeed * 16, t, 0.15);
     if (flight.stalled) {
       this.beepClock -= dt;
       if (this.beepClock <= 0) {
@@ -197,11 +232,13 @@ export class SoundEngine {
     osc.stop(at + seconds + 0.02);
   }
 
-  /** The two-bell chime of a ring flown through cleanly. */
+  /** A ring flown through cleanly: four notes climbing the pentatonic ladder. */
   ringChime() {
     if (!this.ctx) return;
-    this.blip(1318.5, 0.5, 0.10);
-    setTimeout(() => this.blip(1975.5, 0.7, 0.08), 70);
+    const notes = [523.25, 587.33, 659.25, 783.99]; // C5 D5 E5 G5
+    notes.forEach((freq, i) => {
+      setTimeout(() => this.blip(freq, 0.55, 0.095 - i * 0.008), i * 62);
+    });
   }
 
   /** A missed ring: one low, disappointed note. */

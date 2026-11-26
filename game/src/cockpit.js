@@ -1,10 +1,9 @@
-// The cockpit: a backlit instrument panel, the head-up readouts, the minimap, and the
-// game's screens (title, briefing, pause and debrief), all drawn on the same canvas.
-//
-// Six round gauges — airspeed, artificial horizon, altimeter, heading, vertical speed and
-// tachometer — plus fuel and throttle bars and the flap lamps, in warm amber backlight.
-// The artificial horizon is a real one: its horizon bar rolls against the aeroplane's bank
-// and slides with its pitch, so the panel can genuinely be flown by, not just looked at.
+// The cockpit: a backlit instrument panel, the head-up readouts, the minimap, and
+// the game's screens (title, briefing, pause and debrief), on the same canvas.
+// Six round gauges — airspeed, horizon, altimeter, heading, vertical speed and
+// tachometer — plus fuel and throttle bars and the flap lamps, in amber backlight.
+// The horizon is a real one: it rolls against the bank and slides with the pitch,
+// so the panel can genuinely be flown by, not just looked at.
 
 import { KNOTS } from './flight.js';
 import { WORLD_MIN } from './terrain.js';
@@ -31,9 +30,8 @@ export class Cockpit {
     this.mapCanvas = this.buildMinimapBase();
   }
 
-  /** The islands as a little chart, rendered once from the heightfield. Baked
-   * at twice the size it is drawn at, so the chart stays crisp on the panel
-   * when the frame is rasterised at a device pixel ratio of 2. */
+  /** The islands as a little chart, rendered once from the heightfield, baked
+   * at twice the size it is drawn at so it stays crisp at a pixel ratio of 2. */
   buildMinimapBase() {
     const size = 304;
     const canvas = document.createElement('canvas');
@@ -61,9 +59,8 @@ export class Cockpit {
 
   // ---------------------------------------------------------------- the panel
 
-  /** One round gauge shell: dark face, amber ring, glass glint. Returns the centre.
-   * The name sits low on the face, below the tick labels' arc — centred any higher
-   * it collides with them on the full-circle gauges. */
+  /** One round gauge shell: dark face, amber ring, glass glint. The name sits
+   * low on the face, below the tick labels' arc, where it cannot collide. */
   gaugeShell(ctx, cx, cy, r, label, labelY = 0.80) {
     ctx.fillStyle = '#0b0f13';
     ctx.beginPath();
@@ -81,8 +78,7 @@ export class Cockpit {
     if (label) text(ctx, label, cx, cy + r * labelY, r * 0.18, AMBER, 'center', 700);
   }
 
-  /** A digital readout window: a dark inset box the value sits in, so the figures
-   * stay legible over needle tails and tick labels alike. */
+  /** A digital readout window: a dark inset box that keeps the figures legible. */
   readout(ctx, cx, cy, r, str, width) {
     const w = r * width;
     const h = r * 0.30;
@@ -167,9 +163,8 @@ export class Cockpit {
     this.needle(ctx, xs[0], cy, r, ktToAngle(flight.airspeed * KNOTS));
     this.readout(ctx, xs[0], cy, r, `${Math.round(flight.airspeed * KNOTS)} kt`, 0.84);
 
-    // Artificial horizon: the bar rolls against the bank and slides with the pitch.
-    // (Its name is lettered after the art: the shell's label would be painted over
-    // by the sky and ground fills.)
+    // Artificial horizon: the bar rolls against the bank and slides with the
+    // pitch. (Its name is lettered after the art, which would paint over it.)
     this.gaugeShell(ctx, xs[1], cy, r, '');
     ctx.save();
     ctx.beginPath();
@@ -205,17 +200,15 @@ export class Cockpit {
     text(ctx, 'HORIZON', xs[1], cy + r * 0.80, r * 0.18, AMBER, 'center', 700);
 
     // Altimeter, feet: one needle turn per 2,000 ft, with a digital window. The
-    // bottom tick of the full circle is left unnumbered — the gauge's name sits
-    // under it, and the two lettered over each other in the first panel.
+    // bottom tick is left unnumbered — the gauge's name sits under it.
     this.gaugeShell(ctx, xs[2], cy, r, 'ALTIMETER');
     this.ticks(ctx, xs[2], cy, r, 0, Math.PI * 2 * 0.999, 11, ['0', '2', '4', '6', '8', '', '12', '14', '16', '18', ''], 0.155, 0.68, 5);
     const altFt = Math.max(0, flight.pos.y * FT);
     this.needle(ctx, xs[2], cy, r, (altFt / 2000) * Math.PI * 2);
     this.readout(ctx, xs[2], cy, r, `${Math.round(altFt)} ft`, 1.06);
 
-    // Heading: a compass card that turns under a fixed marker. The card's figures
-    // ride a little closer in and smaller than they did, so a figure passing the
-    // bottom of the card clears the gauge's name beneath it.
+    // Heading: a compass card turning under a fixed marker; its figures ride
+    // close in and small, so one passing the bottom clears the gauge's name.
     this.gaugeShell(ctx, xs[3], cy, r, 'HEADING', 0.85);
     ctx.save();
     ctx.beginPath();
@@ -381,6 +374,15 @@ export class Cockpit {
     ctx.fillRect(0, 0, w, h);
   }
 
+  /** The screens' shared card: a dark panel with an amber edge. */
+  panelBox(ctx, px, py, pw, ph) {
+    ctx.fillStyle = 'rgba(13,19,26,0.93)';
+    ctx.fillRect(px, py, pw, ph);
+    ctx.strokeStyle = 'rgba(255,176,84,0.55)';
+    ctx.lineWidth = 1.6;
+    ctx.strokeRect(px, py, pw, ph);
+  }
+
   drawTitle(ctx, view, w, h) {
     const grad = ctx.createLinearGradient(0, 0, w * 0.62, 0);
     grad.addColorStop(0, 'rgba(8,13,19,0.82)');
@@ -426,11 +428,7 @@ export class Cockpit {
     const ph = 300;
     const px = w / 2 - pw / 2;
     const py = h / 2 - ph / 2 - 30;
-    ctx.fillStyle = 'rgba(13,19,26,0.92)';
-    ctx.fillRect(px, py, pw, ph);
-    ctx.strokeStyle = 'rgba(255,176,84,0.55)';
-    ctx.lineWidth = 1.6;
-    ctx.strokeRect(px, py, pw, ph);
+    this.panelBox(ctx, px, py, pw, ph);
     text(ctx, sortie.name.toUpperCase(), px + 30, py + 42, 30, CREAM, 'left', 800);
     text(ctx, sortie.sub, px + 30, py + 72, 15, AMBER, 'left', 600);
     // Wrap the brief by hand: it is written to fit three lines at this size.
@@ -461,11 +459,7 @@ export class Cockpit {
     const ph = 356;
     const px = w / 2 - pw / 2;
     const py = h / 2 - ph / 2 - 26;
-    ctx.fillStyle = 'rgba(13,19,26,0.94)';
-    ctx.fillRect(px, py, pw, ph);
-    ctx.strokeStyle = 'rgba(255,176,84,0.55)';
-    ctx.lineWidth = 1.6;
-    ctx.strokeRect(px, py, pw, ph);
+    this.panelBox(ctx, px, py, pw, ph);
     text(ctx, result.title, px + 30, py + 40, 27, result.delivered ? '#7dd87d' : '#ffb054', 'left', 800);
     text(ctx, result.note, px + 30, py + 68, 15, '#cfe0ea', 'left', 500);
     let y = py + 108;
@@ -479,8 +473,31 @@ export class Cockpit {
     text(ctx, 'TOTAL', px + 30, y + 14, 19, AMBER, 'left', 800);
     text(ctx, `${result.total}`, px + pw - 110, y + 14, 22, AMBER, 'right', 800);
     if (result.grade) {
-      text(ctx, result.grade, px + pw - 52, py + 96, 74, AMBER, 'center', 800);
-      text(ctx, 'GRADE', px + pw - 52, py + 140, 12, CREAM, 'center', 700);
+      // The grade lands like a rubber stamp: big, tilted and faint, then it
+      // slams to size and settles at a working angle in its double ring.
+      if (this.debResult !== result) { this.debResult = result; this.debStart = performance.now(); }
+      const t = (performance.now() - this.debStart) / 1000;
+      const k = clamp(t / 0.42, 0, 1);
+      const ease = 1 - Math.pow(1 - k, 3);
+      const gx = px + pw - 52;
+      ctx.save();
+      ctx.translate(gx, py + 100);
+      ctx.rotate(-0.32 + 0.21 * ease);
+      const stampScale = 2.1 - 1.1 * ease;
+      ctx.scale(stampScale, stampScale);
+      ctx.globalAlpha = Math.min(1, t / 0.15);
+      ctx.strokeStyle = AMBER;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(0, 0, 41, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.arc(0, 0, 35, 0, Math.PI * 2);
+      ctx.stroke();
+      text(ctx, result.grade, 0, 2, 47, AMBER, 'center', 800);
+      ctx.restore();
+      text(ctx, 'GRADE', gx, py + 140, 12, CREAM, 'center', 700);
     }
     const hint = result.delivered && view.sortieIndex < SORTIES.length - 1
       ? 'ENTER — NEXT SORTIE      R — FLY AGAIN      ESC — MENU'
