@@ -78,12 +78,17 @@ class Game {
   // ------------------------------------------------------------ the demo circuit
 
   resetDemo() {
-    const sortie = SORTIES[0];
+    // The demonstration rotates through the sorties, one per circuit: the morning
+    // round, the crosswind run, then the dusk flight around the volcano, so the
+    // title screen shows the whole game the mail pilot is being asked to fly.
+    const index = this.demoIndex || 0;
+    this.demoIndex = (index + 1) % SORTIES.length;
+    const sortie = SORTIES[index];
     const flight = new Aircraft();
-    flight.resetOnStrip(STRIPS[sortie.startStrip], 1);
+    flight.resetOnStrip(STRIPS[sortie.startStrip], sortie.fuel);
     this.demo = {
       flight,
-      run: new SortieRun(sortie, 0),
+      run: new SortieRun(sortie, index),
       pilot: new Autopilot(),
       restClock: 0,
       pattern: 'downwind', // the demo's landing circuit: downwind, base, final
@@ -103,20 +108,29 @@ class Game {
       return;
     }
     const target = run.guidanceTarget(flight);
-    if (flight.onGround && !run.hasFlown) {
-      // Still on the departure roll: aim down the strip, not at the first ring.
-      const strip = STRIPS[run.sortie.startStrip];
+    const strip = STRIPS[run.sortie.startStrip];
+    // The departure is flown straight ahead until the climb is established — high
+    // enough and fast enough that a turn cannot mush the wing back onto the strip.
+    // Chasing the first ring from the moment the wheels leave the ground asks for a
+    // hard bank at stall speed, and a tailwind liftoff sits right at that edge: the
+    // aeroplane unsticks at ground speed with an airspeed barely at the stall.
+    const climbingOut = pilot.phase === 'takeoff' && !flight.onGround
+      && (flight.pos.y < strip.elev + 50 || flight.airspeed < flight.stallSpeed() * 1.45);
+    if (flight.onGround || climbingOut) {
+      // On the departure roll, and in the first climb: aim down the strip.
       const aim = stripPoint(strip, 2400, 0);
       pilot.phase = 'takeoff';
       pilot.flapsWanted = 0;
       pilot.setTarget(aim.x, strip.elev + 130, aim.z, 46);
     } else {
-      pilot.phase = flight.onGround ? 'takeoff' : 'fly';
-      pilot.flapsWanted = 0;
+      pilot.phase = 'fly';
+      pilot.dragFlaps = true; // the pilot works the flaps itself on the ring course
       pilot.setTarget(target.x, target.y, target.z, 41);
     }
+    const wind = windAt(run.sortie, flight.time);
+    pilot.wind = wind;
     const control = pilot.control(flight, dt);
-    const events = flight.step(dt, control, windAt(run.sortie, flight.time), this.terrain);
+    const events = flight.step(dt, control, wind, this.terrain);
     run.update(dt, flight, events, this.sound);
     if (events.crashed || events.ditched) demo.restClock = 3.4; // restart almost at once
   }
@@ -130,6 +144,7 @@ class Game {
     const demo = this.demo;
     const { flight, run, pilot } = demo;
     const strip = STRIPS[run.sortie.landAt];
+    pilot.dragFlaps = false; // the circuit sets its own flap stages
     if (flight.onGround && run.touchdown) {
       pilot.phase = 'rollout';
       pilot.flapsWanted = 0;
@@ -155,8 +170,10 @@ class Game {
       pilot.flapsWanted = 1;
       pilot.setTarget(aim.x, strip.elev + 55, aim.z, 38);
     }
+    const wind = windAt(run.sortie, flight.time);
+    pilot.wind = wind;
     const control = pilot.control(flight, dt);
-    const events = flight.step(dt, control, windAt(run.sortie, flight.time), this.terrain);
+    const events = flight.step(dt, control, wind, this.terrain);
     run.update(dt, flight, events, this.sound);
     if (events.crashed || events.ditched) demo.restClock = 3.4;
   }
@@ -317,6 +334,7 @@ class Game {
       time: this.time,
       dt,
       wind: windAt(sortie, flight.time),
+      scoreGain: run.lastRingGain,
     });
     const stick = isDemo ? { pitch: 0, roll: 0 } : this.input.stick();
     this.planeView.draw(ctx, flight, stick, this.time, renderer.width, renderer.height);

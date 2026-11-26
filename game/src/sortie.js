@@ -38,6 +38,7 @@ export class SortieRun {
     this.prevAlong = null;
     this.message = null;
     this.landingPoints = 0;
+    this.lastRingGain = 0; // the points the last threaded ring paid, for the popup
     this.rejoin = false; // the guidance is flying the aeroplane back to rejoin the course
   }
 
@@ -79,10 +80,10 @@ export class SortieRun {
       // line and come at it again along the line, rather than orbiting the ring itself.
       if (!this.rejoin && alongRaw > segLen + 80 && distToRing > 120) this.rejoin = true;
       if (this.rejoin) {
-        const back = Math.max(150, segLen - 800);
+        const back = Math.max(150, segLen - 550);
         const point = { kind: 'ring', x: prev.x + dx * back, y: ring.alt, z: prev.z + dz * back };
         const distToPoint = Math.hypot(flight.pos.x - point.x, flight.pos.z - point.z);
-        if (distToPoint < 130 || (alongRaw < segLen - 380 && cross < 220)) this.rejoin = false;
+        if (distToPoint < 170 || (alongRaw < segLen - 380 && cross < 220)) this.rejoin = false;
         else return point;
       }
       if (distToRing < 210) return { kind: 'ring', x: ring.x, y: ring.alt, z: ring.z };
@@ -198,6 +199,7 @@ export class SortieRun {
       const points = 100 + accuracy + speedBonus;
       this.score += points;
       this.ringPoints += points;
+      this.lastRingGain = points;
       this.ringsFlown += 1;
       ring.state = 'done';
       this.nextIndex += 1;

@@ -53,6 +53,9 @@ export class Renderer {
     }
     this.smoke = [];
     this.smokeClock = 0;
+    this.particles = []; // ring-pass bursts, spawned when a ring flips to done
+    this.popups = []; // the points, floating up off a threaded ring
+    this.ringStates = null; // last frame's ring states, to catch the flips
     this.resize();
   }
 
@@ -181,16 +184,26 @@ export class Renderer {
 
   /** The whole frame: view is { flight, palette, rings, time, sortie }. */
   render(view) {
-    const { ctx } = this;
     const palette = view.palette;
     this.updateCamera(view.flight, view.dt);
     this.drawSky(palette, view.time);
-    this.drawSea(palette);
+    this.drawSea(palette, view.time);
     this.drawTerrain(palette);
     this.drawStrips(palette, view.time);
     this.drawPlaneShadow(view);
     this.drawWorld(view);
     this.updateSmoke(view.dt, view.wind);
+    // Ring bursts and popups live in the world's time, stepped with the frame.
+    for (const p of this.particles) {
+      p.age += view.dt;
+      p.x += p.vx * view.dt;
+      p.y += p.vy * view.dt;
+      p.z += p.vz * view.dt;
+      p.vy -= 2.4 * view.dt;
+    }
+    this.particles = this.particles.filter((p) => p.age < p.life);
+    for (const p of this.popups) p.age += view.dt;
+    this.popups = this.popups.filter((p) => p.age < 1.25);
   }
 
   drawSky(palette, time) {
@@ -239,7 +252,7 @@ export class Renderer {
     this.horizonY = horizonY;
   }
 
-  drawSea(palette) {
+  drawSea(palette, time) {
     const { ctx, width: w, height: h } = this;
     const horizonY = clamp(this.horizonY, 0, h);
     const grad = ctx.createLinearGradient(0, horizonY, 0, h);
@@ -261,6 +274,19 @@ export class Renderer {
       ctx.lineTo(sx - w * 0.11, h);
       ctx.closePath();
       ctx.fill();
+      // Sparkles on the path: short bright dashes that twinkle as the water
+      // moves — seeded, so the pattern is steady and only the light dances.
+      for (let i = 0; i < 46; i += 1) {
+        const f = hash2(i, 733); // how far down the path
+        const g = hash2(i, 977); // how far across it
+        const twinkle = Math.sin(time * 2.6 + i * 2.39) * Math.sin(time * 1.3 + i * 0.71);
+        if (twinkle < 0.25) continue;
+        const y = horizonY + 6 + f * (h - horizonY - 12);
+        const halfW = w * (0.02 + f * 0.09);
+        const len = 3 + f * 9;
+        ctx.fillStyle = `rgba(255,236,190,${0.34 * twinkle})`;
+        ctx.fillRect(sx + (g - 0.5) * 2 * halfW - len / 2, y, len, 1.6);
+      }
     }
   }
 
@@ -449,13 +475,20 @@ export class Renderer {
   drawWorld(view) {
     const { ctx } = this;
     const palette = view.palette;
+    this.drawCloudShadows(view);
     const items = [];
     // Rings, with their course direction from the sortie's running order.
     const rings = view.rings;
+    if (!this.ringStates || this.ringStates.length !== rings.length) {
+      this.ringStates = rings.map((r) => r.state);
+    }
     for (let i = 0; i < rings.length; i += 1) {
       const ring = rings[i];
       const prev = i === 0 ? view.startPoint : rings[i - 1];
       const next = i === rings.length - 1 ? ring : rings[i + 1];
+      // A ring flipping to flown earns its burst and its floating points.
+      if (this.ringStates[i] !== 'done' && ring.state === 'done') this.ringBurst(ring, prev, next, view);
+      this.ringStates[i] = ring.state;
       items.push({
         depth: this.depthOf(ring.x, ring.alt, ring.z),
         draw: () => this.drawRing(ring, prev, next, view),
@@ -472,12 +505,108 @@ export class Renderer {
     }
     items.sort((a, b) => b.depth - a.depth);
     for (const item of items) if (item.depth > 0) item.draw();
-    // Clouds ride above the world, drawn last among the scenery.
+    // Bursts and popups ride on top of the world they celebrate.
+    for (const p of this.particles) this.drawParticle(p);
+    for (const p of this.popups) this.drawPopup(p);
+    // Clouds ride above the world, drawn last among the scenery — and they
+    // drift, slowly, on the same wind the aeroplane fights.
     const clouds = this.clouds
-      .map((c) => ({ c, depth: this.depthOf(c.x, c.y, c.z) }))
+      .map((c) => {
+        const pos = this.cloudPos(c, view.time);
+        return { c, pos, depth: this.depthOf(pos.x, pos.y, pos.z) };
+      })
       .filter((e) => e.depth > 0)
       .sort((a, b) => b.depth - a.depth);
-    for (const { c, depth } of clouds) this.drawCloud(c, depth, palette);
+    for (const { c, pos, depth } of clouds) this.drawCloud(c, pos, depth, palette);
+  }
+
+  /** A cloud's place right now: its seeded home, drifted east on the wind. */
+  cloudPos(c, time) {
+    const span = 7800;
+    let x = (c.x + time * 2.3 + span / 2) % span;
+    if (x < 0) x += span;
+    return { x: x - span / 2, y: c.y, z: c.z };
+  }
+
+  /** Cloud shadows: soft dark pools on the sea and the low ground, thrown
+   * opposite the sun — the cheapest life a sky can give the water. */
+  drawCloudShadows(view) {
+    const { ctx } = this;
+    const palette = view.palette;
+    const sun = sunVector(palette);
+    const drop = 1 / Math.max(0.14, sun.y);
+    for (const c of this.clouds) {
+      const pos = this.cloudPos(c, view.time);
+      const sx = pos.x - sun.x * pos.y * drop;
+      const sz = pos.z - sun.z * pos.y * drop;
+      const depth = this.depthOf(sx, 0, sz);
+      if (depth < 30 || depth > 2600) continue;
+      const p = this.project(sx, 2, sz);
+      if (!p) continue;
+      const r = c.size * 0.62 * (this.focal / depth);
+      if (r < 6 || r > 720) continue;
+      ctx.fillStyle = 'rgba(10,24,20,0.13)';
+      ctx.beginPath();
+      ctx.ellipse(p.x, p.y, r, r * 0.36, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  /** A threaded ring bursts: sparks in its own plane, and the points float up. */
+  ringBurst(ring, prev, next, view) {
+    let nx = next.x - prev.x;
+    let nz = next.z - prev.z;
+    const nl = Math.hypot(nx, nz) || 1;
+    nx /= nl; nz /= nl;
+    const ux = -nz;
+    const uz = nx;
+    for (let k = 0; k < 24; k += 1) {
+      const a = (k / 24) * Math.PI * 2 + hash2(k, 17) * 0.2;
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      const sp = 5 + hash2(k, 23) * 9;
+      this.particles.push({
+        x: ring.x + ux * ca * ring.r * 0.92,
+        y: ring.alt + sa * ring.r * 0.92,
+        z: ring.z + uz * ca * ring.r * 0.92,
+        vx: ux * ca * sp + nx * (hash2(k, 29) - 0.5) * 5,
+        vy: sa * sp + 1.5,
+        vz: uz * ca * sp + nz * (hash2(k, 29) - 0.5) * 5,
+        age: 0,
+        life: 0.55 + hash2(k, 31) * 0.4,
+      });
+    }
+    if (view.scoreGain) {
+      this.popups.push({ x: ring.x, y: ring.alt + ring.r + 7, z: ring.z, age: 0, text: `+${view.scoreGain}` });
+    }
+  }
+
+  drawParticle(p) {
+    const { ctx } = this;
+    const a = this.project(p.x, p.y, p.z);
+    const b = this.project(p.x + p.vx * 0.035, p.y + p.vy * 0.035, p.z + p.vz * 0.035);
+    if (!a || !b) return;
+    ctx.strokeStyle = `rgba(255,202,110,${0.85 * (1 - p.age / p.life)})`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+  }
+
+  drawPopup(p) {
+    const { ctx } = this;
+    const s = this.project(p.x, p.y + p.age * 15, p.z);
+    if (!s) return;
+    const size = clamp((this.focal / Math.max(24, s.z)) * 13, 13, 30);
+    const alpha = p.age < 0.85 ? 1 : (1.25 - p.age) / 0.4;
+    ctx.font = `800 ${size}px system-ui, 'Segoe UI', sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = 'rgba(10,16,22,0.55)';
+    ctx.fillText(p.text, s.x + 1.5, s.y + 1.5);
+    ctx.fillStyle = `rgba(255,176,84,${alpha})`;
+    ctx.fillText(p.text, s.x, s.y);
   }
 
   depthOf(x, y, z) {
@@ -667,32 +796,39 @@ export class Renderer {
     }
   }
 
-  /** Trees on the near ground: a seeded scatter, drawn as little conifers. */
+  /** Trees on the near ground: a seeded scatter, drawn as little conifers. The
+   * woods are thick enough to read as woods — most cells grow one, many grow two. */
   collectTrees(items) {
     const cell = 95;
     const cx = Math.floor(this.camPos.x / cell);
     const cz = Math.floor(this.camPos.z / cell);
-    for (let gz = cz - 9; gz <= cz + 9; gz += 1) {
-      for (let gx = cx - 9; gx <= cx + 9; gx += 1) {
-        if (hash2(gx, gz) < 0.45) continue;
-        const x = gx * cell + hash2(gx, gz + 500) * 60;
-        const z = gz * cell + hash2(gx + 500, gz) * 60;
-        const ground = this.terrain.heightAt(x, z);
-        if (ground < 3 || ground > 210) continue;
-        const depth = this.depthOf(x, ground, z);
-        if (depth < 6 || depth > 850) continue;
-        items.push({ depth, draw: () => this.drawTree(x, ground, z, depth) });
+    for (let gz = cz - 10; gz <= cz + 10; gz += 1) {
+      for (let gx = cx - 10; gx <= cx + 10; gx += 1) {
+        if (hash2(gx, gz) < 0.36) continue;
+        this.collectTree(items, gx * cell + hash2(gx, gz + 500) * 60, gz * cell + hash2(gx + 500, gz) * 60, gx, gz);
+        if (hash2(gx + 31, gz + 77) > 0.55) {
+          this.collectTree(items, gx * cell + 14 + hash2(gx, gz + 900) * 58, gz * cell + 12 + hash2(gx + 900, gz) * 58, gx + 400, gz);
+        }
       }
     }
   }
 
-  drawTree(x, ground, z, depth) {
+  collectTree(items, x, z, seedX, seedZ) {
+    const ground = this.terrain.heightAt(x, z);
+    if (ground < 3 || ground > 210) return;
+    const depth = this.depthOf(x, ground, z);
+    if (depth < 6 || depth > 1000) return;
+    const s = 0.8 + hash2(seedX, seedZ + 55) * 0.55;
+    items.push({ depth, draw: () => this.drawTree(x, ground, z, depth, s) });
+  }
+
+  drawTree(x, ground, z, depth, s = 1) {
     const { ctx } = this;
     const base = this.project(x, ground, z);
-    const mid = this.project(x, ground + 3.4, z);
-    const top = this.project(x, ground + 6.4, z);
+    const mid = this.project(x, ground + 3.4 * s, z);
+    const top = this.project(x, ground + 6.4 * s, z);
     if (!base || !mid || !top) return;
-    const w = clamp(this.focal * 2.6 / depth, 1.5, 26);
+    const w = clamp(this.focal * 2.6 / depth, 1.5, 26) * s;
     ctx.fillStyle = 'rgba(74,52,32,0.9)';
     ctx.fillRect(base.x - w * 0.08, mid.y, w * 0.16, base.y - mid.y);
     ctx.fillStyle = 'rgba(26,66,30,0.92)';
@@ -741,10 +877,10 @@ export class Renderer {
     ctx.fill();
   }
 
-  drawCloud(cloud, depth, palette) {
+  drawCloud(cloud, pos, depth, palette) {
     const { ctx } = this;
     if (depth > palette.fogFar * 1.5) return;
-    const centre = this.project(cloud.x, cloud.y, cloud.z);
+    const centre = this.project(pos.x, pos.y, pos.z);
     if (!centre) return;
     const scale = this.focal / depth;
     const alpha = 0.5 * (1 - this.fogFactor(depth, palette) * 0.8);

@@ -21,6 +21,9 @@ export class Autopilot {
     this.speed = 46; // m/s to hold
     this.flapsWanted = 0; // stage 0..2
     this.phase = 'fly'; // fly | takeoff | approach | rollout
+    this.wind = { x: 0, z: 0 }; // the wind the driver is stepping the world with
+    this.dragFlaps = false; // the driver sets this on the ring course: the pilot then
+    // manages the flaps itself, using them as drag on the descents between rings
   }
 
   setTarget(x, y, z, speed = 46) {
@@ -42,7 +45,17 @@ export class Autopilot {
     const aimX = this.target.x + (dx / (dist || 1)) * through;
     const aimZ = this.target.z + (dz / (dist || 1)) * through;
     const bearing = Math.atan2(aimX - flight.pos.x, -(aimZ - flight.pos.z));
-    const headingError = wrapAngle(bearing - flight.heading);
+    // Crab into the wind: the nose must point upwind of the ground track the pilot
+    // actually wants, by the angle the wind drifts the aeroplane off it. Aiming the
+    // nose at the point instead lets the track bend downwind, and a ring crossed at
+    // the end of a bent track is crossed wide — on the strait run, wide every time.
+    let desiredHeading = bearing;
+    if (!flight.onGround && flight.airspeed > 12) {
+      const cross = this.wind.x * Math.cos(bearing) + this.wind.z * Math.sin(bearing);
+      const crab = Math.asin(clamp(cross / flight.airspeed, -0.45, 0.45));
+      desiredHeading = bearing - crab;
+    }
+    const headingError = wrapAngle(desiredHeading - flight.heading);
 
     if (flight.onGround) {
       if (this.phase === 'rollout') {
@@ -65,11 +78,21 @@ export class Autopilot {
 
     // Bank toward the target; the bank angle grows with the heading error, and stays
     // gentle while the aeroplane is low and slow in its first climb, or slow on final,
-    // where a steep bank would stall the inside wing.
-    const lowSlow = flight.airspeed < flight.stallSpeed() * 1.45;
+    // where a steep bank would stall the inside wing. The slow cap must sit below the
+    // speed the pilot actually manoeuvres at — an earlier pairing (slow below 1.45
+    // times the stall, manoeuvring at 33 m/s) left the cap engaged through every
+    // intercept, and a 0.32 bank turns so wide that rings were crossed mid-swing.
+    // A big heading error earns a bigger bank instead: the turn is the job then, and
+    // the speed target below rises with the bank to keep the wing flying.
+    const lowSlow = flight.airspeed < flight.stallSpeed() * 1.32;
     const slowFinal = this.phase === 'approach' && flight.airspeed < 31;
-    const bankCap = lowSlow || slowFinal ? 0.32 : 0.68;
-    const targetRoll = clamp(headingError * 1.05, -bankCap, bankCap);
+    let bankCap = lowSlow ? 0.45 : slowFinal ? 0.38 : 0.68;
+    if (!lowSlow && !slowFinal && Math.abs(headingError) > 1.0) bankCap = 0.85;
+    let targetRoll = clamp(headingError * 1.05, -bankCap, bankCap);
+    // Barely flying — just unstuck, or mushing at the stall — the wings stay nearly
+    // level whatever the target says: a banked wing at that speed drops, and an
+    // aeroplane that settles back onto the strip banked over catches a wingtip.
+    if (flight.airspeed < flight.stallSpeed() * 1.2) targetRoll = clamp(targetRoll, -0.25, 0.25);
     control.roll = clamp((targetRoll - flight.roll) * 2.4, -1, 1);
     // Height: a climb-rate demand from the height error, flown with the elevator — but
     // never at the price of the speed: a slow aeroplane pitches for speed first. Near
@@ -79,23 +102,35 @@ export class Autopilot {
     // with the bank — and if the speed still decays toward the stall, recovery comes
     // before everything: nose down, full power, target forgotten until it flies again.
     const bankLift = Math.abs(flight.roll) * 6;
-    const effSpeed = (this.phase === 'fly' && dist < 700 ? Math.min(this.speed, 33) : this.speed) + bankLift;
+    const effSpeed = (this.phase === 'fly' && dist < 700 ? Math.min(this.speed, 36) : this.speed) + bankLift;
     const altError = this.target.y - flight.pos.y;
-    const desiredClimb = clamp(altError * 0.22, -5.5, 5.5);
-    let pitch = (desiredClimb - flight.vel.y) * 0.11 + (flight.airspeed - effSpeed) * 0.016;
+    // Drag flaps on the descents: a clean wing cannot sink fast and stay slow — the
+    // height it loses comes back as speed, and the ring at the bottom is crossed
+    // fast and high. With the flaps out the same descent is flown at the same speed
+    // the climb was, and the aeroplane arrives at the ring's own height, on time.
+    if (this.phase === 'fly' && this.dragFlaps) {
+      this.flapsWanted = altError < -45 ? 2 : altError < -25 ? 1 : 0;
+      control.toggleFlaps = flight.flapStage !== this.flapsWanted;
+    }
+    const desiredClimb = clamp(altError * 0.22, -6.5, 6.5);
+    // The speed term must be strong enough to matter in a descent: with a weak one
+    // the climb demand holds the nose down all the way down a long leg, the height
+    // is traded for speed the whole way, and the aeroplane arrives at the next ring
+    // high, fast, and still turning — a crossing that cannot be threaded.
+    let pitch = (desiredClimb - flight.vel.y) * 0.10 + (flight.airspeed - effSpeed) * 0.030;
     if (flight.airspeed < effSpeed * 0.86) pitch = Math.min(pitch, 0.14);
     if (flight.airspeed > effSpeed * 1.28) pitch = Math.max(pitch, 0.08); // never dive a fast aeroplane steeper
     // Throttle holds the speed, with more in hand when a climb or a turn is demanded,
     // and little of it while the nose is pointed downhill.
     control.throttle = clamp(
-      0.55 + (effSpeed - flight.airspeed) * 0.05 + Math.max(0, desiredClimb) * 0.028 + Math.abs(flight.roll) * 0.13,
+      0.55 + (effSpeed - flight.airspeed) * 0.05 + Math.max(0, desiredClimb) * 0.028 + Math.abs(flight.roll) * 0.22,
       0.08, 1,
     );
     if (flight.airspeed < flight.stallSpeed() * 1.25 && !flight.onGround) {
       pitch = Math.min(pitch, -0.05);
       control.throttle = 1;
     }
-    if (desiredClimb < -1.5 && this.phase === 'fly') control.throttle = Math.min(control.throttle, 0.30);
+    if (desiredClimb < -1.5 && this.phase === 'fly') control.throttle = Math.min(control.throttle, 0.12);
     if (this.phase === 'approach') {
       // On final the two jobs are separated, as they are in a real aeroplane: the
       // elevator flies the glidepath, the throttle flies the speed. One control serving

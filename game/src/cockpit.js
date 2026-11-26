@@ -59,8 +59,10 @@ export class Cockpit {
 
   // ---------------------------------------------------------------- the panel
 
-  /** One round gauge shell: dark face, amber ring, glass glint. Returns the centre. */
-  gaugeShell(ctx, cx, cy, r, label) {
+  /** One round gauge shell: dark face, amber ring, glass glint. Returns the centre.
+   * The name sits low on the face, below the tick labels' arc — centred any higher
+   * it collides with them on the full-circle gauges. */
+  gaugeShell(ctx, cx, cy, r, label, labelY = 0.80) {
     ctx.fillStyle = '#0b0f13';
     ctx.beginPath();
     ctx.arc(cx, cy, r + 5, 0, Math.PI * 2);
@@ -74,11 +76,25 @@ export class Cockpit {
     ctx.beginPath();
     ctx.arc(cx, cy, r - 1, 0, Math.PI * 2);
     ctx.stroke();
-    text(ctx, label, cx, cy + r * 0.62, r * 0.20, AMBER, 'center', 700);
+    if (label) text(ctx, label, cx, cy + r * labelY, r * 0.18, AMBER, 'center', 700);
+  }
+
+  /** A digital readout window: a dark inset box the value sits in, so the figures
+   * stay legible over needle tails and tick labels alike. */
+  readout(ctx, cx, cy, r, str, width) {
+    const w = r * width;
+    const h = r * 0.30;
+    const y = cy + r * 0.31;
+    ctx.fillStyle = '#05080b';
+    ctx.fillRect(cx - w / 2, y - h / 2, w, h);
+    ctx.strokeStyle = 'rgba(255,176,84,0.35)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(cx - w / 2, y - h / 2, w, h);
+    text(ctx, str, cx, y + 0.5, r * 0.19, CREAM, 'center', 700);
   }
 
   /** Tick marks around a gauge, from angle a0 to a1 (radians, 0 = up, clockwise). */
-  ticks(ctx, cx, cy, r, a0, a1, count, labels = null, size = 0.17) {
+  ticks(ctx, cx, cy, r, a0, a1, count, labels = null, size = 0.17, labelRadius = 0.60, skipLine = -1) {
     ctx.strokeStyle = CREAM;
     ctx.fillStyle = CREAM;
     for (let i = 0; i < count; i += 1) {
@@ -87,13 +103,15 @@ export class Cockpit {
       const y0 = cy - Math.cos(a) * r * 0.80;
       const x1 = cx + Math.sin(a) * r * 0.92;
       const y1 = cy - Math.cos(a) * r * 0.92;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(x0, y0);
-      ctx.lineTo(x1, y1);
-      ctx.stroke();
+      if (i !== skipLine) {
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+        ctx.stroke();
+      }
       if (labels) {
-        text(ctx, labels[i], cx + Math.sin(a) * r * 0.60, cy - Math.cos(a) * r * 0.60, r * size, CREAM, 'center', 600);
+        text(ctx, labels[i], cx + Math.sin(a) * r * labelRadius, cy - Math.cos(a) * r * labelRadius, r * size, CREAM, 'center', 600);
       }
     }
   }
@@ -145,10 +163,12 @@ export class Cockpit {
     ctx.stroke();
     this.ticks(ctx, xs[0], cy, r, a0, a1, 7, ['0', '', '50', '', '100', '', '150']);
     this.needle(ctx, xs[0], cy, r, ktToAngle(flight.airspeed * KNOTS));
-    text(ctx, `${Math.round(flight.airspeed * KNOTS)} kt`, xs[0], cy + r * 0.28, r * 0.20, CREAM, 'center', 700);
+    this.readout(ctx, xs[0], cy, r, `${Math.round(flight.airspeed * KNOTS)} kt`, 0.84);
 
     // Artificial horizon: the bar rolls against the bank and slides with the pitch.
-    this.gaugeShell(ctx, xs[1], cy, r, 'HORIZON');
+    // (Its name is lettered after the art: the shell's label would be painted over
+    // by the sky and ground fills.)
+    this.gaugeShell(ctx, xs[1], cy, r, '');
     ctx.save();
     ctx.beginPath();
     ctx.arc(xs[1], cy, r * 0.92, 0, Math.PI * 2);
@@ -180,16 +200,21 @@ export class Cockpit {
     ctx.lineTo(xs[1] + r * 0.16, cy);
     ctx.lineTo(xs[1] + r * 0.52, cy);
     ctx.stroke();
+    text(ctx, 'HORIZON', xs[1], cy + r * 0.80, r * 0.18, AMBER, 'center', 700);
 
-    // Altimeter, feet: one needle turn per 2,000 ft, with a digital window.
+    // Altimeter, feet: one needle turn per 2,000 ft, with a digital window. The
+    // bottom tick of the full circle is left unnumbered — the gauge's name sits
+    // under it, and the two lettered over each other in the first panel.
     this.gaugeShell(ctx, xs[2], cy, r, 'ALTIMETER');
-    this.ticks(ctx, xs[2], cy, r, 0, Math.PI * 2 * 0.999, 11, ['0', '2', '4', '6', '8', '10', '12', '14', '16', '18', '']);
+    this.ticks(ctx, xs[2], cy, r, 0, Math.PI * 2 * 0.999, 11, ['0', '2', '4', '6', '8', '', '12', '14', '16', '18', ''], 0.155, 0.68, 5);
     const altFt = Math.max(0, flight.pos.y * FT);
     this.needle(ctx, xs[2], cy, r, (altFt / 2000) * Math.PI * 2);
-    text(ctx, `${Math.round(altFt)} ft`, xs[2], cy + r * 0.28, r * 0.20, CREAM, 'center', 700);
+    this.readout(ctx, xs[2], cy, r, `${Math.round(altFt)} ft`, 1.06);
 
-    // Heading: a compass card that turns under a fixed marker.
-    this.gaugeShell(ctx, xs[3], cy, r, 'HEADING');
+    // Heading: a compass card that turns under a fixed marker. The card's figures
+    // ride a little closer in and smaller than they did, so a figure passing the
+    // bottom of the card clears the gauge's name beneath it.
+    this.gaugeShell(ctx, xs[3], cy, r, 'HEADING', 0.85);
     ctx.save();
     ctx.beginPath();
     ctx.arc(xs[3], cy, r * 0.92, 0, Math.PI * 2);
@@ -197,9 +222,9 @@ export class Cockpit {
     const cardinals = ['N', '3', '6', 'E', '12', '15', 'S', '21', '24', 'W', '30', '33'];
     for (let i = 0; i < 12; i += 1) {
       const a = i * (Math.PI / 6) - flight.heading;
-      const lx = xs[3] + Math.sin(a) * r * 0.66;
-      const ly = cy - Math.cos(a) * r * 0.66;
-      if (Math.abs(Math.sin(a)) < 0.99) text(ctx, cardinals[i], lx, ly, r * 0.20, i % 3 === 0 ? AMBER : CREAM, 'center', 700);
+      const lx = xs[3] + Math.sin(a) * r * 0.62;
+      const ly = cy - Math.cos(a) * r * 0.62;
+      if (Math.abs(Math.sin(a)) < 0.99) text(ctx, cardinals[i], lx, ly, r * 0.17, i % 3 === 0 ? AMBER : CREAM, 'center', 700);
     }
     ctx.restore();
     ctx.fillStyle = '#d33f2e';
@@ -210,7 +235,7 @@ export class Cockpit {
     ctx.closePath();
     ctx.fill();
     const hdg = ((Math.round(flight.heading * 180 / Math.PI) % 360) + 360) % 360;
-    text(ctx, `${String(hdg).padStart(3, '0')}°`, xs[3], cy + r * 0.28, r * 0.20, CREAM, 'center', 700);
+    this.readout(ctx, xs[3], cy, r, `${String(hdg).padStart(3, '0')}°`, 0.76);
 
     // Vertical speed, thousands of feet per minute.
     this.gaugeShell(ctx, xs[4], cy, r, 'VERT SPEED');

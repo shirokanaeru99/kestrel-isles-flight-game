@@ -25,8 +25,10 @@ function flySteps(flight, run, pilot, terrain, seconds, retarget) {
   const steps = Math.round(seconds / STEP);
   for (let i = 0; i < steps; i += 1) {
     retarget(flight, run, pilot);
+    const wind = windAt(run.sortie, flight.time);
+    pilot.wind = wind;
     const control = pilot.control(flight, STEP);
-    const events = flight.step(STEP, control, windAt(run.sortie, flight.time), terrain);
+    const events = flight.step(STEP, control, wind, terrain);
     run.update(STEP, flight, events, QUIET);
     if (run.finished) break;
   }
